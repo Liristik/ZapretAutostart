@@ -1,0 +1,18 @@
+# Сборка
+ZapretAutostart.exe
+*.exe
+
+# Файлы, которые создаёт сам скрипт
+zapret-autostart.log
+zapret-autostart.cfg
+
+# Сторонние сборки zapret (в репозиторий не входят)
+zapret/
+zapret-*/
+zapret-discord-youtube-*/
+
+# Мусор
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
