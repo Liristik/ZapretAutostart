@@ -41,7 +41,7 @@ Invoke-PS2EXE `
     -Title 'ZapretAutostart' `
     -Description 'Автозапуск и автоподбор стратегии zapret' `
     -Product 'ZapretAutostart' `
-    -Version '1.0.0.0' `
+    -Version '1.1.0.0' `
     -x64 `
     -SupportOS `
     -Verbose

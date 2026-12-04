@@ -85,6 +85,7 @@ if ([string]::IsNullOrWhiteSpace($ConfigPath)) { $script:ConfigFile = Join-Path 
 else                                           { $script:ConfigFile = $ConfigPath }
 
 $script:SweepCooldown = [datetime]::MinValue
+$script:KnownGood = @()
 $CriticalHosts = @('https://www.youtube.com', 'https://discord.com')
 
 # любая непойманная ошибка должна попасть в лог, а не убить exe молча
@@ -114,23 +115,44 @@ function Test-Admin {
 # ------------------------------------------------------------------ конфиг
 
 function Read-Config {
-    $cfg = @{ ZapretPath = ''; Strategy = '' }
+    $cfg = @{ ZapretPath = ''; Strategy = ''; Known = @() }
     if (-not (Test-Path -LiteralPath $script:ConfigFile)) { return $cfg }
     foreach ($line in (Get-Content -LiteralPath $script:ConfigFile -ErrorAction SilentlyContinue)) {
         if ($line -match '^\s*ZapretPath\s*=\s*(.+?)\s*$') { $cfg.ZapretPath = $Matches[1] }
         elseif ($line -match '^\s*Strategy\s*=\s*(.+?)\s*$') { $cfg.Strategy = $Matches[1] }
+        elseif ($line -match '^\s*Known\s*=\s*(.+?)\s*$') {
+            $cfg.Known = @($Matches[1] -split '\s*;\s*' | Where-Object { $_ })
+        }
     }
     return $cfg
 }
 
 function Save-Config {
-    param([string]$Path2, [string]$Strategy2)
+    param([string]$Path2, [string]$Strategy2, [string[]]$Known2 = @())
     $lines = @(
-        '# zapret-autostart: сюда записывается найденная папка и рабочая стратегия',
+        '# zapret-autostart: папка zapret, рабочая стратегия и те, что уже работали',
         ('ZapretPath=' + $Path2),
         ('Strategy=' + $Strategy2)
     )
+    if ($Known2 -and $Known2.Count -gt 0) { $lines += ('Known=' + ($Known2 -join ';')) }
     try { Set-Content -LiteralPath $script:ConfigFile -Value $lines -Encoding UTF8 } catch { }
+}
+
+# стратегии, которые уже работали на этом ПК: их проверяем первыми
+function Add-KnownStrategy {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return }
+    $list = @($Name)
+    foreach ($n in @($script:KnownGood)) {
+        if ($n -ne $Name -and $list.Count -lt 5) { $list += $n }
+    }
+    $script:KnownGood = $list
+}
+
+function Save-State {
+    param([string]$Strategy2)
+    if ($Strategy2) { Add-KnownStrategy $Strategy2 }
+    Save-Config -Path2 $ZapretPath -Strategy2 $Strategy2 -Known2 $script:KnownGood
 }
 
 # ------------------------------------------------------------------ поиск zapret
@@ -140,9 +162,10 @@ function Test-ZapretDir {
     if ([string]::IsNullOrWhiteSpace($Dir)) { return $false }
     if (-not (Test-Path -LiteralPath $Dir)) { return $false }
 
-    # признак zapret — winws.exe, а не название папки
-    if (Test-Path -LiteralPath (Join-Path $Dir 'bin\winws.exe')) { return $true }
-    if (Test-Path -LiteralPath (Join-Path $Dir 'winws.exe')) { return $true }
+    # признак zapret — winws.exe/winws2.exe, а не название папки
+    foreach ($name in @('bin\winws2.exe', 'bin\winws.exe', 'winws2.exe', 'winws.exe')) {
+        if (Test-Path -LiteralPath (Join-Path $Dir $name)) { return $true }
+    }
 
     # другие сборки: любой winws*.exe в bin
     $bin = Join-Path $Dir 'bin'
@@ -197,7 +220,9 @@ function Get-ZapretScore {
     $score = 0
 
     # главное — рабочая структура, а не название
-    if (Test-Path -LiteralPath (Join-Path $Dir 'bin\winws.exe')) { $score += 15 }
+    if (Test-Path -LiteralPath (Join-Path $Dir 'bin\winws2.exe')) { $score += 20 }
+    elseif (Test-Path -LiteralPath (Join-Path $Dir 'bin\winws.exe')) { $score += 15 }
+    elseif (Test-Path -LiteralPath (Join-Path $Dir 'winws2.exe')) { $score += 12 }
     elseif (Test-Path -LiteralPath (Join-Path $Dir 'winws.exe')) { $score += 10 }
     if (Test-Path -LiteralPath (Join-Path $Dir 'lists')) { $score += 6 }
     if (Test-Path -LiteralPath (Join-Path $Dir 'utils\targets.txt')) { $score += 5 }
@@ -296,12 +321,13 @@ function Get-StrategyCandidates {
     $all = @(Get-ChildItem -LiteralPath $ZapretPath -Filter '*.bat' -File -ErrorAction SilentlyContinue)
     $usable = New-Object System.Collections.Generic.List[string]
 
-    # стратегия — это .bat, который запускает winws с параметрами --dpi-desync.
-    # так отсекаются меню вроде service.bat, которые ждут ввода
+    # стратегия — это .bat, который запускает winws/winws2 с --dpi-desync (1.10.x)
+    # или --lua-desync (2.x). Так отсекаются меню вроде service.bat.
     foreach ($b in $all) {
         $txt = ''
         try { $txt = Get-Content -LiteralPath $b.FullName -Raw -Encoding Default -ErrorAction SilentlyContinue } catch { }
-        if ($txt -and $txt -match '(?i)winws' -and $txt -match '(?i)--dpi-desync') {
+        if ($txt -and $txt -match '(?i)winws' -and
+            ($txt -match '(?i)--dpi-desync' -or $txt -match '(?i)--lua-desync')) {
             $usable.Add($b.Name)
         }
     }
@@ -331,10 +357,13 @@ function Get-StrategyCandidates {
 # ------------------------------------------------------------------ проверки
 
 function Get-WinwsProcess {
-    Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Where-Object {
-        # без прав администратора Path у чужого процесса может не читаться
-        if (-not $_.Path) { return $true }
-        $_.Path.ToLower().StartsWith($ZapretPath.ToLower())
+    $names = @('winws', 'winws2')
+    foreach ($n in $names) {
+        Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object {
+            # без прав администратора Path у чужого процесса может не читаться
+            if (-not $_.Path) { return $true }
+            $_.Path.ToLower().StartsWith($ZapretPath.ToLower())
+        }
     }
 }
 
@@ -477,7 +506,7 @@ function Hide-WinwsWindow {
         Add-Type -Namespace Native -Name Win -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 '@ -ErrorAction SilentlyContinue
-        foreach ($p in (Get-Process -Name 'winws' -ErrorAction SilentlyContinue)) {
+        foreach ($p in (@(Get-Process -Name 'winws' -ErrorAction SilentlyContinue) + @(Get-Process -Name 'winws2' -ErrorAction SilentlyContinue))) {
             if ($p.MainWindowHandle -ne 0) { [Native.Win]::ShowWindow($p.MainWindowHandle, 0) | Out-Null }
         }
     } catch { }
@@ -540,12 +569,25 @@ function Wait-Winws {
 }
 
 function Invoke-StrategySweep {
+    param([string]$SkipName = '')
+
     Write-Log 'Подбираю стратегию перебором...' 'Yellow'
-    $candidates = Get-StrategyCandidates
-    if ($candidates.Count -eq 0) {
+    $all = @(Get-StrategyCandidates)
+    if ($all.Count -eq 0) {
         Write-Log 'В папке zapret не найдено .bat со стратегиями.' 'Red'
         return $null
     }
+
+    # порядок: сначала те, что уже работали на этом ПК, потом остальные
+    $ordered = New-Object System.Collections.Generic.List[string]
+    foreach ($n in @($script:KnownGood)) {
+        if ($all -contains $n -and $n -ne $SkipName -and -not $ordered.Contains($n)) { $ordered.Add($n) }
+    }
+    foreach ($n in $all) {
+        if ($n -ne $SkipName -and -not $ordered.Contains($n)) { $ordered.Add($n) }
+    }
+    $candidates = $ordered
+    if ($SkipName) { Write-Log ('  стратегию "{0}" пропускаю: только что не сработала' -f $SkipName) 'Gray' }
 
     $best = $null
     $i = 0
@@ -573,7 +615,7 @@ function Invoke-StrategySweep {
 
         if ($r.Works) {
             $script:Strategy = $name
-            Save-Config -Path2 $ZapretPath -Strategy2 $name
+            Save-State -Strategy2 $name
             Write-Log ('Рабочая стратегия найдена и сохранена: ' + $name) 'Green'
             return $r
         }
@@ -586,7 +628,7 @@ function Invoke-StrategySweep {
     if ($best) {
         Write-Log ('Ни одна стратегия не дала ютуб+дискорд. Лучшая: {0} ({1}/{2})' -f $best.Name, $best.Ok, $best.Total) 'Red'
         $script:Strategy = $best.Name
-        Save-Config -Path2 $ZapretPath -Strategy2 $best.Name
+        Save-State -Strategy2 $best.Name
     }
     else {
         Write-Log 'Подобрать стратегию не удалось.' 'Red'
@@ -608,10 +650,10 @@ function Invoke-Cycle {
 
     $proc = Get-WinwsProcess
     $running = [bool]$proc
-    $anyWinws = [bool](Get-Process -Name 'winws' -ErrorAction SilentlyContinue)
+    $anyWinws = [bool](@(Get-Process -Name 'winws' -ErrorAction SilentlyContinue) + @(Get-Process -Name 'winws2' -ErrorAction SilentlyContinue))
     if ($running) { Write-Log ('winws запущен (PID {0}). Проверяю связь...' -f $proc[0].Id) }
-    elseif ($anyWinws) { Write-Log 'winws запущен из другой папки. Проверяю связь...' 'Yellow' }
-    else          { Write-Log 'winws не запущен. Проверяю связь как есть...' 'Yellow' }
+    elseif ($anyWinws) { Write-Log 'winws/winws2 запущен из другой папки. Проверяю связь...' 'Yellow' }
+    else          { Write-Log 'winws/winws2 не запущен. Проверяю связь как есть...' 'Yellow' }
 
     $check = Test-Connectivity
     $stateText = 'не работает'
@@ -636,7 +678,18 @@ function Invoke-Cycle {
     }
 
     if ($running -and -not $check.Works) {
-        Write-Log 'winws работает, но YouTube/Discord не открываются. Перезапускаю.' 'Yellow'
+        # Одиночный таймаут одного хоста не повод перезапускать zapret:
+        # сначала перепроверяем, иначе получаем лишние рестарты ночью.
+        Write-Log 'Проверка не прошла — перепроверяю перед перезапуском...' 'Gray'
+        Start-Sleep -Seconds 4
+        $retry = Test-Connectivity
+        if ($retry.Works) {
+            Write-Log ('Повторная проверка прошла ({0} из {1}), перезапуск не нужен.' -f
+                $retry.Ok, $retry.Total) 'Green'
+            Save-State -Strategy2 $Strategy
+            return $retry
+        }
+        Write-Log 'Процесс zapret работает, но YouTube/Discord не открываются. Перезапускаю.' 'Yellow'
         Stop-Zapret
         Start-Sleep -Seconds 1
     }
@@ -658,12 +711,22 @@ function Invoke-Cycle {
 
     $after = Test-Connectivity
     if ($after.Works) {
-        Save-Config -Path2 $ZapretPath -Strategy2 $Strategy
+        Save-State -Strategy2 $Strategy
         Write-Log ('Готово: youtube и discord работают ({0} из {1} хостов).' -f $after.Ok, $after.Total) 'Green'
         return $after
     }
 
     Write-Log ('Стратегия "{0}" не пробивает всё: {1} из {2}.' -f $Strategy, $after.Ok, $after.Total) 'Yellow'
+
+    # второй шанс: один сбой YouTube не повод перебирать все стратегии заново
+    Write-Log '  перепроверяю через 4 секунды...' 'Gray'
+    Start-Sleep -Seconds 4
+    $again = Test-Connectivity
+    if ($again.Works) {
+        Write-Log ('Повторная проверка прошла: "{0}" работает, перебор не нужен.' -f $Strategy) 'Green'
+        Save-State -Strategy2 $Strategy
+        return $again
+    }
 
     # перебор не чаще одного раза в 30 минут
     if ((Get-Date) -lt $script:SweepCooldown) {
@@ -672,7 +735,7 @@ function Invoke-Cycle {
     }
     $script:SweepCooldown = (Get-Date).AddMinutes(30)
 
-    $swept = Invoke-StrategySweep
+    $swept = Invoke-StrategySweep -SkipName $Strategy
     if ($swept -and $swept.Works) {
         Write-Log ('Готово: youtube и discord работают ({0} из {1} хостов).' -f $swept.Ok, $swept.Total) 'Green'
         return $swept
@@ -755,6 +818,7 @@ Write-Log '==================== zapret-autostart ===================='
 
 # 1. папка zapret
 $cfg = Read-Config
+$script:KnownGood = @($cfg.Known)
 if (-not $Rescan) {
     if (-not (Test-ZapretDir $ZapretPath) -and (Test-ZapretDir $cfg.ZapretPath)) { $ZapretPath = $cfg.ZapretPath }
 }
@@ -769,7 +833,7 @@ if (-not (Test-ZapretDir $ZapretPath)) {
         if (-not $Quiet) {
             Write-Host ''
             Write-Host 'Автопоиск не нашёл zapret.' -ForegroundColor Yellow
-            Write-Host 'Укажи папку, где лежат general.bat и bin\winws.exe.' -ForegroundColor Yellow
+            Write-Host 'Укажи папку, где лежат general.bat и bin\winws.exe/winws2.exe.' -ForegroundColor Yellow
             Write-Host 'Можно перетащить папку в это окно и нажать Enter.' -ForegroundColor Yellow
             while ($true) {
                 $line = Read-Host 'Путь к папке zapret (пусто — выход)'
@@ -780,7 +844,7 @@ if (-not (Test-ZapretDir $ZapretPath)) {
                     Write-Log ('Указана папка: ' + $ZapretPath) 'Green'
                     break
                 }
-                Write-Host 'В этой папке нет bin\winws.exe. Ещё раз.' -ForegroundColor Red
+                Write-Host 'В этой папке нет bin\winws.exe/winws2.exe. Ещё раз.' -ForegroundColor Red
             }
         }
         if (-not (Test-ZapretDir $ZapretPath)) {
@@ -796,7 +860,7 @@ Write-Log ('Папка zapret: ' + $ZapretPath)
 
 # запоминаем путь, чтобы при следующем запуске не искать заново
 if ($cfg.ZapretPath -ne $ZapretPath) {
-    Save-Config -Path2 $ZapretPath -Strategy2 $cfg.Strategy
+    Save-Config -Path2 $ZapretPath -Strategy2 $cfg.Strategy -Known2 $cfg.Known
 }
 
 # 2. стратегия
@@ -805,6 +869,12 @@ if (-not $Strategy -and -not $Rescan -and $cfg.Strategy) { $Strategy = $cfg.Stra
 if ($Strategy -and -not (Test-Path -LiteralPath (Join-Path $ZapretPath $Strategy))) {
     Write-Log ('Стратегия "' + $Strategy + '" не найдена в папке, буду подбирать.') 'Yellow'
     $Strategy = ''
+}
+if ($Strategy) {
+    Write-Log ('Помню прошлую стратегию: ' + $Strategy + ' — проверяю её первой.') 'Green'
+}
+if ($script:KnownGood.Count -gt 0) {
+    Write-Log ('Уже работали: ' + ($script:KnownGood -join ', '))
 }
 
 if ($RemoveTask) {
@@ -828,6 +898,18 @@ if (-not $CheckOnly -and -not (Test-Admin)) {
     exit
 }
 
+# стартовая стратегия: сначала та, что работала в прошлый раз, потом уже первая из списка
+if (-not $Strategy) {
+    $cands = @(Get-StrategyCandidates)
+    $pick = $null
+    foreach ($n in @($script:KnownGood)) { if ($cands -contains $n) { $pick = $n; break } }
+    if (-not $pick -and $cands.Count -gt 0) { $pick = $cands[0] }
+    if ($pick) {
+        $Strategy = $pick
+        Write-Log ('Стартовая стратегия: ' + $pick)
+    }
+}
+
 try {
     if ($Watch) {
         Write-Log ('Режим наблюдения, интервал ' + $IntervalSeconds + ' с.')
@@ -837,10 +919,6 @@ try {
         }
     }
     else {
-        if (-not $Strategy) {
-            $cands = Get-StrategyCandidates
-            if ($cands.Count -gt 0) { $Strategy = $cands[0] }
-        }
         Invoke-Cycle | Out-Null
     }
 }
@@ -850,3 +928,5 @@ catch {
 finally {
     if (-not $Quiet -and -not $Watch) { Read-Host 'Enter для выхода' }
 }
+
+
