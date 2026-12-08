@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Собирает ZapretAutostart.exe из zapret-autostart.ps1.
 
