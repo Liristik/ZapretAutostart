@@ -551,9 +551,11 @@ function Stop-Zapret {
         Write-Log 'Останавливаю службу zapret.' 'Yellow'
         Stop-Service -Name 'zapret' -Force -ErrorAction SilentlyContinue
     }
-    $proc = Get-WinwsProcess
-    if ($proc) {
-        $proc | Stop-Process -Force -ErrorAction SilentlyContinue
+    # Гасим все winws/winws2, а не только из текущей папки: иначе рядом
+    # остаётся процесс из старой сборки и они мешают друг другу.
+    $procs = @(Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue)
+    if ($procs) {
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
         Start-Sleep -Milliseconds 700
     }
 }
@@ -671,10 +673,11 @@ function Invoke-Cycle {
         return $check
     }
 
-    # связь есть и winws уже работает (пусть из другой папки) — второй не запускаем
-    if ($anyWinws -and $check.Works) {
-        Write-Log 'winws уже работает и связь есть, ничего не трогаю.' 'Green'
-        return $check
+    # работает процесс из другой папки (старая сборка) — заменяем своим
+    if ($anyWinws -and -not $running) {
+        Write-Log 'winws/winws2 запущен из другой папки — останавливаю и запускаю из текущей.' 'Yellow'
+        Stop-Zapret
+        Start-Sleep -Seconds 1
     }
 
     if ($running -and -not $check.Works) {
@@ -751,15 +754,19 @@ function Install-StartupTask {
         return
     }
 
+    # ps2exe-обёртка запускает скрипт дочерним процессом и теряет ключи,
+    # поэтому задачу ставим на сам .ps1, а exe оставляем для ручного запуска.
+    $ps1 = Join-Path $script:BaseDir 'zapret-autostart.ps1'
     $exe = Join-Path $script:BaseDir 'ZapretAutostart.exe'
-    if (Test-Path -LiteralPath $exe) {
-        $action = New-ScheduledTaskAction -Execute $exe `
-            -Argument ('-Watch -Quiet -IntervalSeconds ' + $IntervalSeconds) `
+    if (Test-Path -LiteralPath $ps1) {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+            -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $ps1 + '" -Watch -Quiet -IntervalSeconds ' + $IntervalSeconds) `
             -WorkingDirectory $script:BaseDir
     }
     else {
-        $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-            -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Watch -Quiet -IntervalSeconds ' + $IntervalSeconds)
+        $action = New-ScheduledTaskAction -Execute $exe `
+            -Argument ('-Watch -Quiet -IntervalSeconds ' + $IntervalSeconds) `
+            -WorkingDirectory $script:BaseDir
     }
 
     $trigger = New-ScheduledTaskTrigger -AtLogOn
@@ -815,6 +822,33 @@ function Invoke-Elevated {
 # ------------------------------------------------------------------ main
 
 Write-Log '==================== zapret-autostart ===================='
+
+# --- один сторож на ПК -------------------------------------------------
+# Прошлые версии оставляли висящие экземпляры скрипта: они работали по
+# старому конфигу и поднимали второй winws. Закрываем их, оставляя только себя.
+try {
+    $me = $PID
+    $stale = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.ProcessId -ne $me -and $_.CommandLine -and
+            $_.CommandLine -match 'zapret-autostart\.ps1'
+        })
+    if ($stale.Count -gt 0) {
+        Write-Log ('Закрываю старые экземпляры сторожа: ' + (($stale | ForEach-Object { $_.ProcessId }) -join ', ')) 'Yellow'
+        foreach ($s in $stale) { Stop-Process -Id $s.ProcessId -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Seconds 1
+    }
+}
+catch { }
+
+# Остались процессы от старой сборки или второй экземпляр — гасим все,
+# дальше цикл поднимет нужный. Иначе winws и winws2 одновременно ломают друг друга.
+$allZapret = @(Get-Process -Name 'winws', 'winws2' -ErrorAction SilentlyContinue)
+if ($allZapret.Count -gt 1) {
+    Write-Log ('Найдено несколько процессов zapret ({0}) — останавливаю все и запускаю заново.' -f $allZapret.Count) 'Yellow'
+    Stop-Zapret
+    Start-Sleep -Seconds 2
+}
 
 # 1. папка zapret
 $cfg = Read-Config
